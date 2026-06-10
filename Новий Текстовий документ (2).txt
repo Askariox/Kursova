@@ -1,0 +1,238 @@
+#include <WiFi.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include "driver/i2s.h"
+#include <math.h>
+
+const char* ssid = "ESP32_MIC";
+const char* password = "12345678";
+
+AsyncWebServer server(80);
+AsyncWebSocket ws("/ws");
+
+bool streaming = false;
+
+// INMP441
+#define MIC_BCLK 26
+#define MIC_WS   25
+#define MIC_SD   22
+
+#define SAMPLE_RATE 16000
+#define FRAME_SAMPLES 128
+
+const char page[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+</head>
+<body style="text-align:center;font-family:Arial;">
+
+<h2>ESP32 MIC</h2>
+<div id="status" style="margin:20px;font-size:22px;">READY</div>
+
+<button style="width:80%;height:120px;font-size:30px" onclick="toggleStream()">
+START / STOP
+</button>
+
+<script>
+let ws;
+let audioCtx = null;
+let listening = false;
+let nextPlayTime = 0;
+let started = false;
+
+function connectWs() {
+  ws = new WebSocket("ws://" + location.host + "/ws");
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => {
+    document.getElementById("status").innerText = "CONNECTED";
+  };
+
+  ws.onclose = () => {
+    document.getElementById("status").innerText = "DISCONNECTED";
+  };
+
+  ws.onerror = () => {
+    document.getElementById("status").innerText = "WS ERROR";
+  };
+
+  ws.onmessage = (event) => {
+    if (!listening || !audioCtx) return;
+
+    const data = new Int16Array(event.data);
+    const buffer = audioCtx.createBuffer(1, data.length, 16000);
+    const ch = buffer.getChannelData(0);
+
+    for (let i = 0; i < data.length; i++) {
+      ch[i] = data[i] / 32768.0;
+    }
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(audioCtx.destination);
+
+    const now = audioCtx.currentTime;
+    if (nextPlayTime < now + 0.03) {
+      nextPlayTime = now + 0.03;
+    }
+
+    src.start(nextPlayTime);
+    nextPlayTime += buffer.duration;
+  };
+}
+
+async function toggleStream() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    await audioCtx.resume();
+  }
+
+  if (!ws || ws.readyState !== 1) {
+    document.getElementById("status").innerText = "WS NOT READY";
+    return;
+  }
+
+  if (!started) {
+    listening = true;
+    nextPlayTime = audioCtx.currentTime + 0.05;
+    ws.send("START");
+    document.getElementById("status").innerText = "STREAMING";
+    started = true;
+  } else {
+    listening = false;
+    ws.send("STOP");
+    document.getElementById("status").innerText = "STOPPED";
+    started = false;
+  }
+}
+
+connectWs();
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+void i2sInit() {
+  i2s_config_t config = {
+    .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
+    .sample_rate = SAMPLE_RATE,
+    .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+    .channel_format = I2S_CHANNEL_FMT_ONLY_LEFT,
+    .communication_format = I2S_COMM_FORMAT_I2S_MSB,
+    .intr_alloc_flags = 0,
+    .dma_buf_count = 8,
+    .dma_buf_len = 64,
+    .use_apll = false,
+    .tx_desc_auto_clear = false,
+    .fixed_mclk = 0
+  };
+
+  i2s_pin_config_t pins = {
+    .bck_io_num = MIC_BCLK,
+    .ws_io_num = MIC_WS,
+    .data_out_num = I2S_PIN_NO_CHANGE,
+    .data_in_num = MIC_SD
+  };
+
+  i2s_driver_install(I2S_NUM_0, &config, 0, NULL);
+  i2s_set_pin(I2S_NUM_0, &pins);
+  i2s_zero_dma_buffer(I2S_NUM_0);
+}
+
+void onWsEvent(AsyncWebSocket *server,
+               AsyncWebSocketClient *client,
+               AwsEventType type,
+               void *arg,
+               uint8_t *data,
+               size_t len) {
+  if (type == WS_EVT_DATA) {
+    String msg;
+    msg.reserve(len);
+    for (size_t i = 0; i < len; i++) msg += (char)data[i];
+
+    if (msg == "START") {
+      streaming = true;
+      Serial.println("START");
+    } else if (msg == "STOP") {
+      streaming = false;
+      Serial.println("STOP");
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+
+  Serial.print("IP: ");
+  Serial.println(WiFi.softAPIP());
+
+  ws.onEvent(onWsEvent);
+  server.addHandler(&ws);
+
+  server.on("/", HTTP_GET, [](AsyncWebServerRequest *req) {
+    req->send_P(200, "text/html", page);
+  });
+
+  server.begin();
+  i2sInit();
+}
+
+void loop() {
+  ws.cleanupClients();
+
+  if (streaming) {
+    int32_t raw[FRAME_SAMPLES];
+    int16_t pcm[FRAME_SAMPLES];
+    size_t bytesRead = 0;
+
+    i2s_read(I2S_NUM_0, raw, sizeof(raw), &bytesRead, portMAX_DELAY);
+
+    // Стан фільтрів
+    static float hp_x1 = 0.0f;
+    static float hp_y1 = 0.0f;
+    static float lp_y1 = 0.0f;
+    static float env = 0.0f;
+
+    // Параметри для мови
+    const float hp_alpha = 0.985f;   // high-pass, прибирає гул/низ
+    const float lp_alpha = 0.25f;    // low-pass, відрізає високий шум
+    const float gain = 1.6f;         // помірне підсилення
+    const float gate = 18.0f;        // поріг шумогейта
+
+    for (int i = 0; i < FRAME_SAMPLES; i++) {
+      float x = (float)(raw[i] >> 12);
+
+      // high-pass
+      float hp = hp_alpha * (hp_y1 + x - hp_x1);
+      hp_x1 = x;
+      hp_y1 = hp;
+
+      // low-pass
+      lp_y1 = lp_y1 + lp_alpha * (hp - lp_y1);
+      float s = lp_y1;
+
+      // envelope для шумогейта
+      float a = fabsf(s);
+      env = env * 0.98f + a * 0.02f;
+
+      if (env < gate) {
+        s = 0.0f;
+      } else {
+        s *= gain;
+      }
+
+      if (s > 28000.0f) s = 28000.0f;
+      if (s < -28000.0f) s = -28000.0f;
+
+      pcm[i] = (int16_t)s;
+    }
+
+    ws.binaryAll((uint8_t*)pcm, sizeof(pcm));
+  }
+}
